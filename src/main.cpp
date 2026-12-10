@@ -22,9 +22,16 @@ static constexpr int PIN_BCK = 14;
 static constexpr int PIN_WS = 25;
 static constexpr int PIN_DATA = 26;
 
-// Nominal rate of the external clock. In slave mode this only sizes internal
-// dividers; the real rate is whatever LRCLK the clock generator supplies.
+// Actual rate of the external clock (used for the sine table).
 static constexpr int SAMPLE_RATE = 48000;
+
+// Rate handed to the I2S driver. In slave mode it does not set any output
+// clock; IDF 4.4 only uses it to derive the internal module clock:
+//   mclk = rate * 64 * bits_per_sample, divided down from 160 MHz.
+// At 48000 * 64 * 32 = 98.3 MHz the divider would be < 2, which the ESP32
+// cannot do, and TX stays silent. 24000 gives 49.2 MHz (divider 3.25), still
+// well above the required 8 * BCLK = 24.6 MHz.
+static constexpr int I2S_DRIVER_RATE = 24000;
 static constexpr float TONE_HZ = 500.0f;
 static constexpr float AMPLITUDE = 0.75f;
 
@@ -50,7 +57,7 @@ static void fill_sine_table() {
 static bool i2s_setup() {
     i2s_config_t cfg = {};
     cfg.mode = (i2s_mode_t)(I2S_MODE_SLAVE | I2S_MODE_TX);
-    cfg.sample_rate = SAMPLE_RATE;
+    cfg.sample_rate = I2S_DRIVER_RATE;
     cfg.bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT;  // 32-bit slots
     cfg.channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT;
     cfg.communication_format = I2S_COMM_FORMAT_STAND_I2S;  // Philips, 1-BCLK delay
@@ -63,10 +70,12 @@ static bool i2s_setup() {
     cfg.mclk_multiple = I2S_MCLK_MULTIPLE_DEFAULT;
     cfg.bits_per_chan = I2S_BITS_PER_CHAN_DEFAULT;
 
-    if (i2s_driver_install(I2S_PORT, &cfg, 0, nullptr) != ESP_OK) {
-        Serial.println("i2s_driver_install failed");
+    esp_err_t err = i2s_driver_install(I2S_PORT, &cfg, 0, nullptr);
+    if (err != ESP_OK) {
+        Serial.printf("i2s_driver_install failed: %s\n", esp_err_to_name(err));
         return false;
     }
+    Serial.printf("I2S driver clock: %.0f Hz nominal\n", i2s_get_clk(I2S_PORT));
 
     i2s_pin_config_t pins = {};
     pins.mck_io_num = I2S_PIN_NO_CHANGE;
