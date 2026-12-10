@@ -5,7 +5,10 @@
 // The serial log reports the measured LRCLK rate, as a check that the
 // external clocks reach the ESP32.
 //
-// Diagnostics (for "clocks present, DATA stays low"):
+// The ESP32 slave TX needs an internal bit clock faster than the external
+// BCLK, or DATA stays low: see apply_slave_clock_fix().
+//
+// Diagnostics:
 //  - at boot, GPIO26 toggles as a plain GPIO at 1 kHz for 2 s (pin path test)
 //  - I2S and GPIO matrix registers are dumped after every (re)configuration
 //  - serial commands change slot width, driver rate and clock dividers live;
@@ -56,6 +59,15 @@ static int slot_bits = 32;
 // 49.2 MHz (divider 3.25) for both slot widths.
 static int default_driver_rate(int bits) { return bits == 32 ? 24000 : 48000; }
 static int driver_rate = 24000;
+
+// Slave-mode clock fix, applied after every driver install.
+// Measured on this board: the ESP32 only shifts data out in slave TX mode if
+// its *internal* bit clock (module clock / tx_bck_div_num) is faster than the
+// external BCLK (3.072 MHz here). The IDF 4.4 driver derives the internal BCK
+// from the nominal sample rate, which gives 1.536 MHz, and DATA stays low.
+// Module clock 160/2 = 80 MHz, BCK div 8 -> internal BCK 10 MHz (> 3x BCLK).
+static constexpr unsigned SLAVE_CLKM_DIV = 2;
+static constexpr unsigned SLAVE_BCK_DIV = 8;
 
 static uint64_t frames_total = 0;
 static uint32_t t_start_ms = 0;
@@ -118,6 +130,15 @@ static void dump_registers() {
     Serial.println("----------------------");
 }
 
+static void apply_slave_clock_fix() {
+    i2s_stop(I2S_PORT);
+    I2S0.clkm_conf.clkm_div_num = SLAVE_CLKM_DIV;
+    I2S0.clkm_conf.clkm_div_b = 0;
+    I2S0.clkm_conf.clkm_div_a = 1;
+    I2S0.sample_rate_conf.tx_bck_div_num = SLAVE_BCK_DIV;
+    i2s_start(I2S_PORT);
+}
+
 static bool i2s_setup() {
     i2s_driver_uninstall(I2S_PORT);  // harmless if not installed
 
@@ -154,6 +175,8 @@ static bool i2s_setup() {
         Serial.printf("i2s_set_pin failed: %s\n", esp_err_to_name(err));
         return false;
     }
+
+    apply_slave_clock_fix();
     dump_registers();
     return true;
 }
