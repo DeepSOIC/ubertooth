@@ -13,6 +13,7 @@
 // PI servo that keeps the buffer half full (see "Rate servo" below).
 //
 // LEDs (active high): IO13 = buffer low / underrun, IO27 = buffer high / overrun.
+// Pairing button (IO19), Bluetooth status LED (IO18), takeover: see bt_ui.cpp.
 
 #include <Arduino.h>
 #include <atomic>
@@ -21,6 +22,7 @@
 #include <soc/i2s_struct.h>
 
 #include "BluetoothA2DPSink.h"
+#include "bt_ui.h"
 #include "fir_table.h"
 
 // ---------------------------------------------------------------- pins / I2S
@@ -105,7 +107,7 @@ class NullOutput : public BluetoothA2DPOutput {
 };
 
 static NullOutput null_out;
-static BluetoothA2DPSink a2dp;
+static BtSink a2dp;
 
 // ---------------------------------------------------------------- I2S
 
@@ -384,6 +386,7 @@ void setup() {
     a2dp.set_output(null_out);
     a2dp.set_stream_reader(bt_data, false);
     a2dp.set_sample_rate_callback(bt_rate);
+    bt_ui_begin(a2dp);
     a2dp.start(BT_NAME);
     Serial.printf("A2DP sink \"%s\" started, free heap %u\n", BT_NAME,
                   ESP.getFreeHeap());
