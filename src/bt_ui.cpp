@@ -41,7 +41,6 @@ static constexpr int PIN_BUTTON = 19;
 static constexpr int PIN_LED = 18;
 
 static constexpr uint32_t POLL_MS = 10;
-static constexpr int DEBOUNCE_SAMPLES = 3;          // 30 ms stable
 static constexpr uint32_t SHORT_PRESS_MAX_MS = 1000;
 static constexpr uint32_t ERASE_HOLD_MS = 10000;
 static constexpr uint32_t BLINK_PERIOD_MS = 333;    // 3 Hz
@@ -336,7 +335,6 @@ static void erase_keys() {
 
 static void ui_task(void *) {
     bool pressed = false;
-    int change_count = 0;
     uint32_t press_start = 0;
     bool long_done = false;
     uint32_t flash_until = 0;
@@ -351,22 +349,16 @@ static void ui_task(void *) {
         while (xQueueReceive(events, &e, 0) == pdTRUE) handle_event(e, now);
         takeover_timeouts(now);
 
-        // Debounce: the level must differ from the accepted state for
-        // DEBOUNCE_SAMPLES consecutive polls.
+        // No software debounce: relies on the RC filter on the button.
         bool raw = digitalRead(PIN_BUTTON) == LOW;
         if (raw != pressed) {
-            if (++change_count >= DEBOUNCE_SAMPLES) {
-                change_count = 0;
-                pressed = raw;
-                if (pressed) {
-                    press_start = now;
-                    long_done = false;
-                } else if (!long_done && now - press_start < SHORT_PRESS_MAX_MS) {
-                    set_pairing(!pairing.load());
-                }
+            pressed = raw;
+            if (pressed) {
+                press_start = now;
+                long_done = false;
+            } else if (!long_done && now - press_start < SHORT_PRESS_MAX_MS) {
+                set_pairing(!pairing.load());
             }
-        } else {
-            change_count = 0;
         }
 
         if (pressed && !long_done && now - press_start >= ERASE_HOLD_MS) {
