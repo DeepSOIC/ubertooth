@@ -2,8 +2,8 @@
 //
 // Button on IO19 to ground (internal pull-up, 1 uF across it for debounce):
 //   short press (< 1 s)   toggles pairing mode (discoverable)
+//   released after 1-10 s disconnects the connected phone (stays paired)
 //   hold for 10 s         disconnects and erases all pairing keys
-//   released after 1-10 s does nothing
 // Pairing mode stays on until the button is pressed again or a phone
 // connects. Outside pairing mode the sink is connectable but not
 // discoverable: phones that are already paired can still connect.
@@ -12,6 +12,7 @@
 //   3 Hz blink, full brightness   pairing mode
 //   5 % glow                      connected
 //   off                           disconnected
+//   3 quick blinks                button held 1 s: release now disconnects
 //   fast flicker for 1.5 s        keys erased
 //
 // Takeover: the sink stays connectable while a phone is connected. A second
@@ -46,6 +47,8 @@ static constexpr uint32_t ERASE_HOLD_MS = 10000;
 static constexpr uint32_t BLINK_PERIOD_MS = 333;    // 3 Hz
 static constexpr uint32_t ERASE_FLASH_MS = 1500;
 static constexpr uint32_t ERASE_FLASH_PERIOD_MS = 100;
+static constexpr uint32_t HOLD_BLINK_PERIOD_MS = 120;  // 3 blinks at the 1 s mark
+static constexpr uint32_t HOLD_BLINK_MS = 3 * HOLD_BLINK_PERIOD_MS;
 
 static constexpr uint32_t KICK_TIMEOUT_MS = 5000;     // old phone must be gone by then
 static constexpr uint32_t SELF_CONNECT_WAIT_MS = 1500;// newcomer link still up: let it connect
@@ -305,6 +308,18 @@ static void takeover_timeouts(uint32_t now) {
     }
 }
 
+// The phone stays paired and can reconnect from its side. The disconnect
+// reason is "normal", so the library does not auto-reconnect.
+static void disconnect_phone() {
+    takeover = Takeover::None;
+    if (!have_peer) {
+        Serial.println("disconnect: no phone connected");
+        return;
+    }
+    Serial.printf("disconnecting %s\n", bda_str(peer));
+    esp_a2d_sink_disconnect(peer);
+}
+
 static void erase_keys() {
     Serial.println("erasing pairing keys");
     takeover = Takeover::None;
@@ -337,8 +352,17 @@ static void ui_task(void *) {
     bool pressed = false;
     uint32_t press_start = 0;
     bool long_done = false;
-    uint32_t flash_until = 0;
+    bool hold_signalled = false;
+    uint32_t flash_start = 0;
+    uint32_t flash_len = 0;
+    uint32_t flash_period = 0;
     bool flashing = false;
+    auto flash = [&](uint32_t t, uint32_t len, uint32_t period) {
+        flash_start = t;
+        flash_len = len;
+        flash_period = period;
+        flashing = true;
+    };
 
     TickType_t wake = xTaskGetTickCount();
     for (;;) {
@@ -356,9 +380,19 @@ static void ui_task(void *) {
             if (pressed) {
                 press_start = now;
                 long_done = false;
-            } else if (!long_done && now - press_start < SHORT_PRESS_MAX_MS) {
-                set_pairing(!pairing.load());
+                hold_signalled = false;
+            } else if (!long_done) {
+                if (now - press_start < SHORT_PRESS_MAX_MS) {
+                    set_pairing(!pairing.load());
+                } else {
+                    disconnect_phone();
+                }
             }
+        }
+
+        if (pressed && !hold_signalled && now - press_start >= SHORT_PRESS_MAX_MS) {
+            hold_signalled = true;
+            flash(now, HOLD_BLINK_MS, HOLD_BLINK_PERIOD_MS);
         }
 
         if (pressed && !long_done && now - press_start >= ERASE_HOLD_MS) {
@@ -366,13 +400,13 @@ static void ui_task(void *) {
             led_set(LED_FULL);
             erase_keys();
             now = millis();
-            flash_until = now + ERASE_FLASH_MS;
-            flashing = true;
+            flash(now, ERASE_FLASH_MS, ERASE_FLASH_PERIOD_MS);
         }
 
         uint32_t duty;
-        if (flashing && (int32_t)(flash_until - now) > 0) {
-            duty = (now / (ERASE_FLASH_PERIOD_MS / 2)) & 1 ? LED_FULL : 0;
+        if (flashing && now - flash_start < flash_len) {
+            // Starts with the LED on.
+            duty = ((now - flash_start) / (flash_period / 2)) & 1 ? 0 : LED_FULL;
         } else if (pairing.load()) {
             flashing = false;
             duty = now % BLINK_PERIOD_MS < BLINK_PERIOD_MS / 2 ? LED_FULL : 0;
