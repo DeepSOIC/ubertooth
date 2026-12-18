@@ -95,11 +95,11 @@ Programmer: FTDI usb-serial. Connect RX to TX, TX to RX, and DTR to DTR and CTS 
   to stay connectable while a phone is connected (needed for takeover) and to
   get link events. It replaces the library's audio output with a dummy one,
   because the firmware handles I2S itself.
-- [arduino-audio-tools](https://github.com/pschatzmann/arduino-audio-tools) by
-  Phil Schatzmann, fetched by PlatformIO (`lib_deps`). ESP32-A2DP needs it when
-  built with `A2DP_I2S_AUDIOTOOLS=1`. The firmware does not use it directly.
+  ESP32-A2DP is built with `A2DP_I2S_AUDIOTOOLS=0`, so its optional
+  [arduino-audio-tools](https://github.com/pschatzmann/arduino-audio-tools)
+  dependency (GPL-3.0) is not used.
 
-The filter design scripts in `fir/` need Python with numpy and scipy, and optinally [fir_crossover_design](https://github.com/DeepSOIC/fir_crossover_design) to plot the spectral response.
+The filter design scripts in `fir/` need Python with numpy and scipy, and optionally [fir_crossover_design](https://github.com/DeepSOIC/fir_crossover_design) to plot the spectral response.
 
 ## Audio path
 
@@ -172,3 +172,9 @@ python "fir maker.py"            # writes fir-31s-64xos.txt
 python make_header.py fir-31s-64xos.txt 64 ../src/fir_table.h
 ```
 
+
+## License
+
+MIT, see [LICENSE](LICENSE). This covers the code in this repository.
+Libraries used by the firmware keep their own licenses (ESP32-A2DP:
+Apache-2.0).
