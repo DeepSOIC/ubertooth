@@ -38,24 +38,7 @@ static constexpr int OUT_BLOCK = 240;    // frames per i2s_write (5 ms)
 
 static const char *BT_NAME = "Uberamp1";
 
-// ---------------------------------------------------------------- tuning
-
-static constexpr double BUF_SECONDS = 0.300;     // logical buffer length
-static constexpr double TARGET_FRACTION = 0.5;   // servo setpoint: half full
-static constexpr double DANGER_LOW = 0.2;        // below 60 ms: aggressive + LED
-static constexpr double DANGER_HIGH = 0.8;       // above 240 ms: aggressive + LED
-
-static constexpr double SERVO_TAU = 30.0;        // s, closed-loop time constant
-static constexpr double FILL_AVG_TAU = 1.0;      // s, smoothing of the fill level
-static constexpr double CORR_LIMIT = 300e-6;     // normal clamp of the rate correction
-static constexpr double FAST_TAU = 2.0;          // s, extra gain in the danger zone
-static constexpr double FAST_LIMIT = 5000e-6;    // clamp while in the danger zone
 static constexpr uint32_t LED_HOLD_MS = 300;     // keep LED lit after a condition ends
-
-// PI gains for a critically damped loop: s^2 + KP s + KI = (s + 1/tau)^2.
-// Plant: d(fill error, seconds)/dt = (true rate offset) - corr.
-static constexpr double KP = 2.0 / SERVO_TAU;
-static constexpr double KI = 1.0 / (SERVO_TAU * SERVO_TAU);
 
 // ---------------------------------------------------------------- ring buffer
 //
@@ -65,32 +48,94 @@ static constexpr double KI = 1.0 / (SERVO_TAU * SERVO_TAU);
 // 48 kHz, 300 ms = 14400 frames), which leaves headroom before the writer
 // overtakes unread data.
 
-static constexpr uint32_t RB_FRAMES = 16384;
-static constexpr uint32_t RB_MASK = RB_FRAMES - 1;
+struct FrameRing {
+    static constexpr uint32_t FRAMES = 16384;
+    static constexpr uint32_t MASK = FRAMES - 1;
 
-static int16_t *rb;                       // interleaved L, R
-static std::atomic<uint32_t> rb_wr{0};    // total frames written (wraps)
-static std::atomic<uint32_t> fs_in{44100};
-static std::atomic<bool> reset_req{true};
+    int16_t* data = nullptr;       // interleaved L, R
+    /// Playhead, 32.32 fixed point frame position;
+    /// does not wrap around the buffer, needs to be &MASKed 
+    /// to obtain buffer index
+    uint64_t r_pos = 0;
+    /// writehead (like playhead, but no fractional part)
+    std::atomic<uint32_t> w_pos{0}; 
+};
+
+// ---------------------------------------------------------------- ASRC state
+
+struct Asrc {
+    // Tuning
+    static constexpr double BUF_SECONDS = 0.300;     // logical buffer length
+    static constexpr double TARGET_FRACTION = 0.5;   // servo setpoint: half full
+    static constexpr double DANGER_LOW = 0.2;        // below 60 ms: aggressive + LED
+    static constexpr double DANGER_HIGH = 0.8;       // above 240 ms: aggressive + LED
+
+    static constexpr double SERVO_TAU = 30.0;        // s, closed-loop time constant
+    static constexpr double FILL_AVG_TAU = 1.0;      // s, smoothing of the fill level
+    static constexpr double CORR_LIMIT = 300e-6;     // normal clamp of the rate correction
+    static constexpr double FAST_TAU = 2.0;          // s, extra gain in the danger zone
+    static constexpr double FAST_LIMIT = 5000e-6;    // clamp while in the danger zone
+
+    // PI gains for a critically damped loop: s^2 + KP s + KI = (s + 1/tau)^2.
+    // Plant: d(fill error, seconds)/dt = (true rate offset) - corr.
+    static constexpr double KP = 2.0 / SERVO_TAU;
+    static constexpr double KI = 1.0 / (SERVO_TAU * SERVO_TAU);
+
+    FrameRing rb;
+
+    // Written by the BT task.
+    std::atomic<uint32_t> fs_in{44100};
+    // Set by the BT task (on a sample rate change, and initially at boot) to ask
+    // the loop task to restart playback: produce_block() clears it, drops the
+    // buffered audio by moving the playhead to the write head, and waits for the
+    // buffer to refill to the setpoint.
+    std::atomic<bool> reset_req{true};
+
+    // Everything below belongs to the loop task.
+    bool playing = false;
+
+    // Rate servo
+    //
+    // x = (smoothed fill - target) in seconds of input audio.
+    // corr = KP * x + integ, integ += KI * x * dt, both clamped to CORR_LIMIT.
+    // integ converges to the actual clock mismatch between the phone and the
+    // external LRCLK (beyond the nominal 44100/48000).
+    // In the danger zone an extra proportional term (1/FAST_TAU) acts on the part
+    // of the error beyond the zone edge, with the wider FAST_LIMIT clamp, and the
+    // integrator is frozen so a transient does not corrupt the rate estimate.
+    double integ = 0;
+    double fill_avg = 0;
+    double corr = 0;
+
+    uint32_t underruns = 0, overruns = 0, clips = 0;
+    // Interpolator cost; print_status() reports and resets it every second.
+    uint32_t stat_cycles = 0, stat_frames = 0;
+
+    // Fills out_buf with the next OUT_BLOCK output frames (silence while not
+    // playing) and runs the rate servo. Loop task.
+    void produce_block();
+};
+
+static Asrc asrc;
 
 // Runs in the Bluetooth stack task.
 static void bt_data(const uint8_t *data, uint32_t len) {
     uint32_t n = len / 4;
-    if (n > RB_FRAMES) {  // never expected; keep the newest part
-        data += (n - RB_FRAMES) * 4;
-        n = RB_FRAMES;
+    if (n > FrameRing::FRAMES) {  // never expected; keep the newest part
+        data += (n - FrameRing::FRAMES) * 4;
+        n = FrameRing::FRAMES;
     }
-    uint32_t w = rb_wr.load(std::memory_order_relaxed);
-    uint32_t i = w & RB_MASK;
-    uint32_t first = min(n, RB_FRAMES - i);
-    memcpy(rb + 2 * i, data, first * 4);
-    memcpy(rb, data + first * 4, (n - first) * 4);
-    rb_wr.store(w + n, std::memory_order_release);
+    uint32_t w = asrc.rb.w_pos.load(std::memory_order_relaxed);
+    uint32_t i = w & FrameRing::MASK;
+    uint32_t first = min(n, FrameRing::FRAMES - i);
+    memcpy(asrc.rb.data + 2 * i, data, first * 4);
+    memcpy(asrc.rb.data, data + first * 4, (n - first) * 4);
+    asrc.rb.w_pos.store(w + n, std::memory_order_release);
 }
 
 static void bt_rate(uint16_t rate) {
-    fs_in.store(rate);
-    reset_req.store(true);
+    asrc.fs_in.store(rate);
+    asrc.reset_req.store(true);
 }
 
 // The library's default output falls back to the legacy I2S driver and would
@@ -146,29 +191,11 @@ static void i2s_setup() {
 }
 
 // ---------------------------------------------------------------- playback
-//
-// Playhead: 32.32 fixed point frame position. The integer part is in the same
-// wrapping frame-count space as rb_wr.
 
-static uint64_t pos;
-static bool playing = false;
-
-// Rate servo
-//
-// x = (smoothed fill - target) in seconds of input audio.
-// corr = KP * x + integ, integ += KI * x * dt, both clamped to CORR_LIMIT.
-// integ converges to the actual clock mismatch between the phone and the
-// external LRCLK (beyond the nominal 44100/48000).
-// In the danger zone an extra proportional term (1/FAST_TAU) acts on the part
-// of the error beyond the zone edge, with the wider FAST_LIMIT clamp, and the
-// integrator is frozen so a transient does not corrupt the rate estimate.
-static double integ = 0;
-static double fill_avg = 0;
-static double corr = 0;
-
-static uint32_t underruns = 0, overruns = 0;
 static uint32_t led_low_until = 0, led_high_until = 0;
 
+/// our temporary buffer that holds a single chunk of audio, processed in one loop iteration. 
+/// It is not the dma buffer.
 static int32_t out_buf[OUT_BLOCK * 2];
 
 // ---------------------------------------------------------------- interpolator
@@ -184,13 +211,11 @@ static_assert(FIR_TAPS % 2 == 0, "FIR window must be even");
 // Frames the interpolator reads ahead of the playhead's integer part, plus one.
 static constexpr int LOOKAHEAD = FIR_TAPS / 2 + 1;
 
-static uint32_t stat_cycles = 0, stat_frames = 0, clips = 0;
-
 static inline int32_t to_i32(float v) {
     v *= 65536.0f;  // 16-bit scale to left-justified 32-bit
     // 2147483520 is the largest float below 2^31.
-    if (v > 2147483520.0f) { clips++; return INT32_MAX; }
-    if (v < -2147483648.0f) { clips++; return INT32_MIN; }
+    if (v > 2147483520.0f) { asrc.clips++; return INT32_MAX; }
+    if (v < -2147483648.0f) { asrc.clips++; return INT32_MIN; }
     return (int32_t)v;
 }
 
@@ -204,55 +229,55 @@ static inline void interp_sinc(uint64_t pos, int32_t *out) {
     const uint32_t fr = (uint32_t)pos;
     const uint32_t p = fr >> (32 - PHASE_BITS);
     const float d = (float)(fr & (0xFFFFFFFFu >> PHASE_BITS)) *
-                    (1.0f / (float)(1ull << (32 - PHASE_BITS)));
+                    (1.0f / (float)(1ull << (32 - PHASE_BITS))); //phase remainder
     const float *a = fir_table[p];
     const float *b = fir_table[p + 1];
     const uint32_t top = n + FIR_TAPS / 2;
     float acc_l = 0.0f, acc_r = 0.0f;
     for (int m = 0; m < FIR_TAPS; m++) {
-        const float c = a[m] + d * (b[m] - a[m]);
-        const uint32_t i = (top - m) & RB_MASK;
-        acc_l += c * (float)rb[2 * i];
-        acc_r += c * (float)rb[2 * i + 1];
+        const float c = a[m] + d * (b[m] - a[m]); //interpolated fir value
+        const uint32_t i = (top - m) & FrameRing::MASK;
+        acc_l += c * (float)asrc.rb.data[2 * i];
+        acc_r += c * (float)asrc.rb.data[2 * i + 1];
     }
     out[0] = to_i32(acc_l);
     out[1] = to_i32(acc_r);
 }
 
-static void produce_block() {
+void Asrc::produce_block() {
     const double fs = fs_in.load();
     const double cap = BUF_SECONDS * fs;
     const double target = TARGET_FRACTION * cap;
     const double dt = (double)OUT_BLOCK / FS_OUT;
     const uint32_t now = millis();
 
-    uint32_t w = rb_wr.load(std::memory_order_acquire);
+    uint32_t w = rb.w_pos.load(std::memory_order_acquire);
 
     if (reset_req.exchange(false)) {
         playing = false;
-        pos = (uint64_t)w << 32;
+        rb.r_pos = (uint64_t)w << 32;
     }
 
     if (!playing) {
         // Wait until the buffer has filled up to the setpoint, then start
         // exactly at the target distance behind the write head.
-        uint32_t avail = w - (uint32_t)(pos >> 32);
-        if (avail > RB_FRAMES) {  // stale playhead; restart from write head
-            pos = (uint64_t)w << 32;
+        uint32_t avail = w - (uint32_t)(rb.r_pos >> 32);
+        if (avail > FrameRing::FRAMES) {  // stale playhead; restart from write head
+            rb.r_pos = (uint64_t)w << 32;
         } else if (avail >= (uint32_t)target) {
-            pos = (uint64_t)(w - (uint32_t)target) << 32;
+            rb.r_pos = (uint64_t)(w - (uint32_t)target) << 32;
             fill_avg = target;
             playing = true;
         }
     }
 
     if (playing) {
-        double fill = (double)(int32_t)(w - (uint32_t)(pos >> 32)) -
-                      (double)(uint32_t)pos / 4294967296.0;
+        double fill = (double)(int32_t)(w - (uint32_t)(rb.r_pos >> 32)) -
+                      (double)(uint32_t)rb.r_pos / 4294967296.0;
 
         if (fill > cap) {
             // Hard overrun: jump back to the setpoint, dropping audio.
-            pos = (uint64_t)(w - (uint32_t)target) << 32;
+            rb.r_pos = (uint64_t)(w - (uint32_t)target) << 32;
             fill = fill_avg = target;
             overruns++;
             led_high_until = now + LED_HOLD_MS;
@@ -283,14 +308,14 @@ static void produce_block() {
         // playhead.
         if (fill < ratio * OUT_BLOCK + LOOKAHEAD) {
             playing = false;
-            pos = (uint64_t)w << 32;
+            rb.r_pos = (uint64_t)w << 32;
             underruns++;
             led_low_until = now + LED_HOLD_MS;
         } else {
             const uint32_t t0 = ESP.getCycleCount();
             for (int k = 0; k < OUT_BLOCK; k++) {
-                interp_sinc(pos, out_buf + 2 * k);
-                pos += step;
+                interp_sinc(rb.r_pos, out_buf + 2 * k);
+                rb.r_pos += step;
             }
             stat_cycles += ESP.getCycleCount() - t0;
             stat_frames += OUT_BLOCK;
@@ -312,16 +337,16 @@ static void print_status() {
     uint32_t now = millis();
     if (now - last < 1000) return;
     last = now;
-    double fs = fs_in.load();
+    double fs = asrc.fs_in.load();
     // Cycles per output frame; the budget at 240 MHz / 48 kHz is 5000.
-    uint32_t cpf = stat_frames ? stat_cycles / stat_frames : 0;
-    stat_cycles = stat_frames = 0;
+    uint32_t cpf = asrc.stat_frames ? asrc.stat_cycles / asrc.stat_frames : 0;
+    asrc.stat_cycles = asrc.stat_frames = 0;
     Serial.printf("%s fs_in=%5.0f fill=%6.1fms corr=%+7.1fppm integ=%+7.1fppm "
                   "underruns=%u overruns=%u | sinc %u cyc/frame (%.1f%%) clips=%u\n",
-                  playing ? "PLAY" : "WAIT", fs, fill_avg / fs * 1000.0,
-                  corr * 1e6, integ * 1e6, underruns, overruns,
+                  asrc.playing ? "PLAY" : "WAIT", fs, asrc.fill_avg / fs * 1000.0,
+                  asrc.corr * 1e6, asrc.integ * 1e6, asrc.underruns, asrc.overruns,
                   cpf,
-                  cpf * 100.0 * FS_OUT / ESP.getCpuFreqMHz() / 1e6, clips);
+                  cpf * 100.0 * FS_OUT / ESP.getCpuFreqMHz() / 1e6, asrc.clips);
 }
 
 // ---------------------------------------------------------------- main
@@ -333,9 +358,9 @@ void setup() {
     digitalWrite(PIN_LED_LOW, LOW);
     digitalWrite(PIN_LED_HIGH, LOW);
 
-    rb = (int16_t *)heap_caps_calloc(RB_FRAMES * 2, sizeof(int16_t),
+    asrc.rb.data = (int16_t *)heap_caps_calloc(FrameRing::FRAMES * 2, sizeof(int16_t),
                                      MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!rb) {
+    if (!asrc.rb.data) {
         Serial.println("ring buffer allocation failed");
         while (true) delay(1000);
     }
@@ -352,9 +377,14 @@ void setup() {
 }
 
 void loop() {
-    produce_block();
+    asrc.produce_block();
+    
+    // i2s_write has 4 dma buffers. It waits till one has been sent out, 
+    // and then copies our buf into the free inner buffer, and returns. 
+    // Thus it paces our loop.
     size_t written;
     i2s_write(I2S_PORT, out_buf, sizeof(out_buf), &written, portMAX_DELAY);
+    
     update_leds();
     print_status();
 }
